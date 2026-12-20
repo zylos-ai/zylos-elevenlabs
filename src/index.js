@@ -1,4 +1,4 @@
-import { loadConfig } from './config.js';
+import { loadConfig } from './lib/config.js';
 import { createProvider } from './provider.js';
 
 const server = createProvider(loadConfig());

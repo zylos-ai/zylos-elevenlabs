@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
-import { validateConfig } from './config.js';
+import { validateConfig } from './lib/config.js';
 import { errors, ProviderError, errorPayload, json, object, options, readBody, upstreamError } from './protocol.js';
 import { realtime } from './realtime.js';
 
@@ -10,6 +10,8 @@ const formats = new Map([
   ['audio/mp4', 'mp4'], ['audio/mpeg', 'mp3'],
 ]);
 const outputFormats = { wav: 'wav_24000', mp3: 'mp3_44100_128' };
+const UPLOAD_LIMIT = 20 * 1024 * 1024;
+const VOICE_CACHE_MS = 60_000;
 const pcmFormat = { encoding: 'pcm_s16le', rate: 24000, channels: 1 };
 
 export function createProvider(input, {
@@ -25,12 +27,14 @@ export function createProvider(input, {
     });
     if (!response.ok) {
       const detail = await response.json().catch(() => null);
-      throw upstreamError(response.status, detail?.detail?.status);
+      throw upstreamError(response.status, detail?.detail);
     }
     return response;
   }
 
-  async function info(signal) {
+  let voiceCache;
+  let voiceRefresh;
+  async function fetchVoices(signal) {
     const voices = [];
     const seen = new Set();
     let token;
@@ -49,20 +53,32 @@ export function createProvider(input, {
       if (typeof token !== 'string' || !token || seen.has(token)) throw new ProviderError('provider_error');
       seen.add(token);
     } while (true);
+    return voices;
+  }
+
+  async function info() {
+    const fallback = config.voice_id ? [{ id: config.voice_id, languages: [] }] : [];
+    if (!voiceCache || Date.now() >= voiceCache.expires) {
+      voiceRefresh ??= fetchVoices(AbortSignal.timeout(2000))
+        .then(voices => { voiceCache = { voices, expires: Date.now() + VOICE_CACHE_MS }; })
+        .catch(() => { voiceCache = { voices: fallback, expires: Date.now() + VOICE_CACHE_MS }; })
+        .finally(() => { voiceRefresh = undefined; });
+      await voiceRefresh;
+    }
     return {
       protocol: 1,
       stt: { batch: true, stream: true, interim: true, endpointing: 'provider',
-        input_formats: [...formats.keys()], languages: [], max_seconds: 60, timestamps: true,
+        input_formats: [...formats.keys()], languages: [], max_seconds: Math.floor((UPLOAD_LIMIT - 44) / 32000), timestamps: true,
         stream_input: { encoding: 'pcm_s16le', rates: [16000] } },
       tts: { batch: true, stream_output: true, output_formats: Object.keys(outputFormats),
-        voices, max_chars: 4096, instructions: false },
+        voices: voiceCache.voices, max_chars: 4096, instructions: false },
     };
   }
 
   async function transcribe(req, res, url, signal) {
     const mime = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
     if (!formats.has(mime)) throw new ProviderError('unsupported_format');
-    const audio = await readBody(req, 20 * 1024 * 1024);
+    const audio = await readBody(req, UPLOAD_LIMIT);
     let extra;
     try { extra = options(url.searchParams.has('provider_options') ? JSON.parse(url.searchParams.get('provider_options')) : undefined); }
     catch { throw new ProviderError('invalid_request'); }
@@ -75,7 +91,7 @@ export function createProvider(input, {
     form.set('file', new Blob([audio], { type: mime }), 'audio.' + formats.get(mime));
     form.set('model_id', url.searchParams.get('model') || config.stt_model);
     if (url.searchParams.has('language')) form.set('language_code', url.searchParams.get('language'));
-    form.set('timestamps_granularity', timestamps === 'true' ? 'word' : 'none');
+    if (timestamps === 'true') form.set('timestamps_granularity', 'word');
     const response = await upstream('/v1/speech-to-text', { method: 'POST', body: form }, signal);
     const data = await response.json();
     if (typeof data.text !== 'string') throw new ProviderError('provider_error');
@@ -162,7 +178,7 @@ export function createProvider(input, {
     try {
       const url = new URL(req.url, 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/v1/info') {
-        json(res, 200, await info(AbortSignal.any([abort.signal, AbortSignal.timeout(5000)])));
+        json(res, 200, await info());
       } else if (req.method === 'POST' && url.pathname === '/v1/stt/transcribe') {
         await transcribe(req, res, url, batchSignal);
       } else if (req.method === 'POST' && url.pathname === '/v1/tts/synthesize') {

@@ -1,7 +1,15 @@
 import WebSocket from 'ws';
-import { ProviderError, errorPayload, options, upstreamError } from './protocol.js';
+import { ProviderError, errorPayload, options, readBody, upstreamError } from './protocol.js';
+
+const END_TIMEOUT_MS = 5000;
 
 const eventErrors = {
+  error: 'provider_error',
+  transcriber_error: 'provider_error',
+  insufficient_audio_activity: 'provider_error',
+  commit_throttled: 'rate_limited',
+  resource_exhausted: 'rate_limited',
+  unaccepted_terms: 'provider_auth_failed',
   auth_error: 'provider_auth_failed',
   quota_exceeded: 'quota_exceeded',
   rate_limited: 'rate_limited',
@@ -22,12 +30,14 @@ export function realtime(client, config, endpoint) {
   let dirty = false;
   let commits = 0;
   let finished = false;
+  let endTimer;
   const send = event => {
     if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(event));
   };
   function close() {
     if (finished) return;
     finished = true;
+    clearTimeout(endTimer);
     upstream?.terminate();
     client.close();
   }
@@ -68,12 +78,20 @@ export function realtime(client, config, endpoint) {
     phase = 'connecting';
     upstream = new WebSocket(url, { headers: { 'xi-api-key': config.api_key },
       handshakeTimeout: 10000, maxPayload: 1024 * 1024, followRedirects: false });
-    upstream.on('unexpected-response', (_request, response) => {
-      response.resume();
-      fail(upstreamError(response.statusCode));
+    upstream.on('unexpected-response', async (_request, response) => {
+      const timer = setTimeout(() => response.destroy(), 5000);
+      let detail;
+      try { detail = JSON.parse(await readBody(response, 64 * 1024))?.detail; }
+      catch { response.destroy(); }
+      finally { clearTimeout(timer); }
+      fail(upstreamError(response.statusCode, detail));
     });
     upstream.on('error', () => fail(new ProviderError('provider_error')));
-    upstream.on('close', () => fail(new ProviderError('provider_error')));
+    upstream.on('close', () => {
+      if (finished) return;
+      if (phase === 'ending') done();
+      else fail(new ProviderError('provider_error'));
+    });
     upstream.on('message', data => {
       if (finished) return;
       try {
@@ -88,15 +106,15 @@ export function realtime(client, config, endpoint) {
           if (interim) send({ type: 'partial', seg, text: event.text });
         } else if (type === 'committed_transcript' && typeof event.text === 'string') {
           if (commits) commits--;
-          else {
+          else if (endpointing === 'client') {
             // Audio may already be in flight for the next segment. Flush it on end.
             send({ type: 'warning', code: 'segment_auto_committed', seg });
           }
           send({ type: 'final', seg: seg++, text: event.text });
           transcript += event.text;
           if (phase === 'ending' && commits === 0) done();
-        } else {
-          throw new ProviderError(eventErrors[type] ?? 'provider_error');
+        } else if (Object.hasOwn(eventErrors, type)) {
+          throw new ProviderError(eventErrors[type]);
         }
       } catch (error) { fail(error); }
     });
@@ -124,6 +142,7 @@ export function realtime(client, config, endpoint) {
       if (event.type === 'end') {
         phase = 'ending';
         if (!commits) done();
+        else endTimer = setTimeout(done, END_TIMEOUT_MS);
       }
     } catch (error) { fail(error); }
   });

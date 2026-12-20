@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket, { WebSocketServer } from 'ws';
 import { createProvider } from '../src/provider.js';
 
-async function fixture(t, { voice = 'account-voice' } = {}) {
+async function fixture(t, { voice = 'account-voice', silentCommit = false } = {}) {
   const calls = [];
   let failure;
   const upstream = http.createServer(async (req, res) => {
@@ -18,7 +19,7 @@ async function fixture(t, { voice = 'account-voice' } = {}) {
     calls.push({ url: req.url, headers: req.headers, body: Buffer.concat(parts) });
     if (failure) {
       res.writeHead(failure.status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ detail: { status: failure.code, message: 'fixture-key' } }));
+      res.end(JSON.stringify({ detail: { status: failure.code, code: failure.detailCode, message: 'fixture-key' } }));
     } else if (req.url.startsWith('/v2/voices')) {
       res.end(JSON.stringify({ voices: [{ voice_id: 'account-voice' }], has_more: false }));
     } else if (req.url === '/v1/speech-to-text') {
@@ -27,7 +28,9 @@ async function fixture(t, { voice = 'account-voice' } = {}) {
       ] }));
     } else {
       res.writeHead(200, { 'Content-Type': 'audio/wav' });
-      res.write(Buffer.from([1]));
+      res.flushHeaders();
+      await new Promise(resolve => res.write(Buffer.from([1]), resolve));
+      await delay(100);
       res.end(Buffer.from([0, 2, 0]));
     }
   });
@@ -39,6 +42,13 @@ async function fixture(t, { voice = 'account-voice' } = {}) {
     ws.on('message', buffer => {
       const event = JSON.parse(buffer);
       frames.push(event);
+      if (silentCommit) {
+        if (!event.commit) {
+          ws.send(JSON.stringify({ message_type: 'warning' }));
+          ws.send(JSON.stringify({ message_type: 'committed_transcript', text: 'auto' }));
+        }
+        return;
+      }
       ws.send(JSON.stringify(event.commit ? { message_type: 'committed_transcript', text: 'hello' } :
         { message_type: 'partial_transcript', text: 'hel' }));
     });
@@ -92,6 +102,11 @@ test('batch transcription and discovery implement provider protocol and credenti
     assert.equal(form.get('language_code'), 'en');
     assert.equal(form.get('timestamps_granularity'), 'word');
   }
+  const plain = await f.request('/v1/stt/transcribe', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: 'audio' });
+  assert.equal(plain.status, 200);
+  const plainCall = f.calls.at(-1);
+  const plainForm = await new Response(plainCall.body, { headers: { 'Content-Type': plainCall.headers['content-type'] } }).formData();
+  assert.equal(plainForm.has('timestamps_granularity'), false);
   const count = f.calls.length;
   assert.equal((await f.request('/v1/stt/transcribe', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: 'x' })).status, 415);
   assert.equal(f.calls.length, count);
@@ -162,12 +177,58 @@ test('batch and native TTS preserve voice, PCM alignment and error format', { ti
   assert.ok(audio.every(e => Buffer.from(e.data, 'base64').length % 2 === 0));
   assert.deepEqual(Buffer.concat(audio.map(e => Buffer.from(e.data, 'base64'))), Buffer.from([1, 0, 2, 0]));
   assert.deepEqual(events.slice(-2), [{ type: 'segment_end', seg: 0, text: 'hello' }, { type: 'done' }]);
-  for (const [status, code, expected] of [[401, '', 'provider_auth_failed'], [429, 'quota_exceeded', 'quota_exceeded'], [429, '', 'rate_limited']]) {
-    f.fail({ status, code });
+  for (const [status, code, detailCode, expected] of [
+    [401, '', '', 'provider_auth_failed'], [401, 'quota_exceeded', '', 'quota_exceeded'],
+    [402, '', 'insufficient_credits', 'quota_exceeded'], [429, '', '', 'rate_limited'],
+  ]) {
+    f.fail({ status, code, detailCode });
     const rejected = await synthesize({ text: 'hello' });
     const payload = await rejected.json();
     assert.equal(payload.error.code, expected);
+    assert.equal(rejected.status, expected === 'provider_auth_failed' ? 502 : 429);
     assert.ok(!JSON.stringify(payload).includes('fixture-key'));
   }
   assert.equal((await synthesize({ text: 'hello', voice: '' })).status, 400);
+});
+
+
+test('voice discovery failure preserves local capability metadata', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  f.fail({ status: 401 });
+  const response = await f.request('/v1/info');
+  assert.equal(response.status, 200);
+  const info = await response.json();
+  assert.equal(info.stt.stream, true);
+  assert.deepEqual(info.tts.voices, [{ id: 'account-voice', languages: [] }]);
+  assert.equal(info.stt.max_seconds, Math.floor((20 * 1024 * 1024 - 44) / 32000));
+  const calls = f.calls.length;
+  assert.equal((await f.request('/v1/info')).status, 200);
+  assert.equal(f.calls.length, calls);
+});
+
+test('VAD end drains existing finals even when upstream ignores the final commit', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { silentCommit: true });
+  const ws = f.connect();
+  t.after(() => ws.terminate());
+  const events = [];
+  ws.on('message', data => events.push(JSON.parse(data)));
+  await once(ws, 'open', { signal: AbortSignal.timeout(5000) });
+  async function wait(type, ms = 5000) {
+    const deadline = Date.now() + ms;
+    while (!events.some(event => event.type === type)) {
+      assert.ok(!events.some(event => event.type === 'error'));
+      assert.ok(Date.now() < deadline, 'Missing ' + type);
+      await delay(10);
+    }
+  }
+  ws.send(JSON.stringify({ type: 'start', format: { encoding: 'pcm_s16le', rate: 16000, channels: 1 }, endpointing: 'auto' }));
+  await wait('ready');
+  ws.send(Buffer.from([1, 0]));
+  await wait('final');
+  ws.send(JSON.stringify({ type: 'end' }));
+  await wait('done', 7000);
+  assert.deepEqual(events.filter(event => event.type === 'final'), [{ type: 'final', seg: 0, text: 'auto' }]);
+  assert.equal(events.at(-1).text, 'auto');
+  assert.ok(!events.some(event => event.type === 'warning' || event.type === 'error'));
+  assert.equal(f.frames.at(-1).commit, true);
 });

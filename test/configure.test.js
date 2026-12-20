@@ -26,6 +26,7 @@ test('configure stores private credentials and preserves config on invalid updat
   assert.equal(updated.status, 0, updated.stderr);
   const saved = fs.readFileSync(configFile, 'utf8');
   assert.equal(JSON.parse(saved).api_key, 'fixture-key');
+  assert.equal(JSON.parse(saved).enabled, true);
   assert.equal(JSON.parse(saved).tts_model, 'test-model');
   const rejected = configure({ ELEVENLABS_VOICE_ID: 0 });
   assert.equal(rejected.status, 1);

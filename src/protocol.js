@@ -43,8 +43,10 @@ export async function readBody(req, limit) {
 }
 
 export function upstreamError(status, detail) {
+  if (status === 402 || detail?.status === 'quota_exceeded' ||
+      ['insufficient_credits', 'payment_required'].includes(detail?.code)) return new ProviderError('quota_exceeded');
   if (status === 401 || status === 403) return new ProviderError('provider_auth_failed');
-  if (status === 429) return new ProviderError(detail === 'quota_exceeded' ? 'quota_exceeded' : 'rate_limited');
+  if (status === 429) return new ProviderError('rate_limited');
   if (status === 413) return new ProviderError('input_too_long');
   if (status === 415) return new ProviderError('unsupported_format');
   if (status === 400 || status === 422) return new ProviderError('invalid_request');

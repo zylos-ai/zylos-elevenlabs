@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { directory, validateConfig } from '../src/config.js';
+import { directory, validateConfig } from '../src/lib/config.js';
 
 const configPath = path.join(directory(), 'config.json');
 try {

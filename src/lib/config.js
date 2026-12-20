@@ -10,7 +10,7 @@ export const defaults = {
 };
 
 export function validateConfig(input) {
-  const config = { ...defaults, ...input };
+  const config = { enabled: true, ...defaults, ...input };
   for (const key of ['api_key', ...Object.keys(defaults)]) {
     if (typeof config[key] !== 'string' || !config[key].trim()) throw new Error('Missing or invalid ' + key);
   }
